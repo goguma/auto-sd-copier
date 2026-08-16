@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=75"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sd-nas-backup"
+version = "0.1.0"
+description = "Headless Raspberry Pi SD card to NAS backup appliance"
+requires-python = ">=3.12"
+dependencies = [
+    "exifread>=3,<4",
+    "gpiod>=2.2,<3",
+    "Pillow>=11,<12",
+    "pyudev>=0.24,<1",
+    "spidev>=3.7,<4",
+]
+
+[project.scripts]
+sd-backup = "sdbackup.main:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.unittest]
+start-directory = "tests"

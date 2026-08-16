@@ -1,0 +1,49 @@
+[app]
+name = "SD Backup"
+log_level = "INFO"
+health_check_interval_seconds = 5.0
+
+[display]
+backend = "st7789"
+preview_path = "var/previews/lcd.png"
+width = 240
+height = 240
+spi_bus = 0
+spi_device = 0
+spi_speed_hz = 40000000
+dc_pin = 25
+reset_pin = 27
+backlight_pin = 24
+rotation = 0
+
+[buttons]
+enabled = true
+debounce_milliseconds = 50
+rotation = 90
+invert_up_down = true
+invert_left_right = true
+up_pin = 6
+down_pin = 19
+left_pin = 5
+right_pin = 26
+press_pin = 13
+key1_pin = 21
+key2_pin = 20
+key3_pin = 16
+
+[destination]
+path = "/mnt/nas/Photo"
+mount_point = "/mnt/nas"
+# Replace this documentation-only address and export with your NAS values.
+expected_source = "192.0.2.10:/export/media"
+allowed_filesystems = ["nfs", "nfs4"]
+write_probe = true
+
+[source]
+mount_point = "/run/sdbackup/source"
+read_only = true
+
+[backup]
+verification = "size"
+chunk_size_mib = 8
+session_directory = "/var/lib/sdbackup/sessions"
