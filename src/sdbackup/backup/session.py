@@ -2,9 +2,11 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 from datetime import datetime
+import hashlib
 import json
 from pathlib import Path
 import secrets
+from typing import Iterable
 
 
 @dataclass(slots=True)
@@ -21,6 +23,27 @@ class SessionRecord:
     conflicts: int = 0
     status: str = "running"
     error: str | None = None
+    source_fingerprint: str | None = None
+    files_done: int = 0
+    bytes_done: int = 0
+    current_file: str | None = None
+    last_progress_at: str | None = None
+    resume_count: int = 0
+
+
+def source_fingerprint(source_root: Path, paths: Iterable[Path]) -> str:
+    """Return a stable identity for the media-file snapshot on a card."""
+    digest = hashlib.sha256()
+    entries: list[tuple[str, int]] = []
+    for path in paths:
+        relative = path.relative_to(source_root).as_posix()
+        entries.append((relative, path.stat().st_size))
+    for relative, size in sorted(entries):
+        digest.update(relative.encode("utf-8", errors="surrogateescape"))
+        digest.update(b"\0")
+        digest.update(str(size).encode("ascii"))
+        digest.update(b"\n")
+    return digest.hexdigest()
 
 
 class SessionStore:
@@ -35,6 +58,8 @@ class SessionStore:
         manufacturer: str,
         files_total: int,
         bytes_total: int,
+        source_fingerprint: str | None = None,
+        mirror: bool = True,
     ) -> SessionRecord:
         now = datetime.now().astimezone()
         record = SessionRecord(
@@ -45,12 +70,14 @@ class SessionStore:
             manufacturer=manufacturer,
             files_total=files_total,
             bytes_total=bytes_total,
+            source_fingerprint=source_fingerprint,
         )
-        self.save(record)
-        self._write_incomplete_marker(record)
+        self.save(record, mirror=mirror)
+        if mirror:
+            self._write_incomplete_marker(record)
         return record
 
-    def save(self, record: SessionRecord) -> None:
+    def save(self, record: SessionRecord, *, mirror: bool = True) -> None:
         self.directory.mkdir(parents=True, exist_ok=True)
         path = self.directory / f"{record.session_id}.json"
         temporary = path.with_suffix(".json.tmp")
@@ -59,7 +86,7 @@ class SessionStore:
             encoding="utf-8",
         )
         temporary.replace(path)
-        if self.mirror_directory is not None:
+        if mirror and self.mirror_directory is not None:
             try:
                 self.mirror_directory.mkdir(parents=True, exist_ok=True)
                 mirror = self.mirror_directory / path.name
@@ -73,6 +100,54 @@ class SessionStore:
                 # Local state remains authoritative if NAS disappears.
                 pass
 
+    def resume(self, record: SessionRecord, *, mirror: bool = False) -> None:
+        record.status = "running"
+        record.completed_at = None
+        record.error = None
+        record.resume_count += 1
+        self.save(record, mirror=mirror)
+        if mirror:
+            self._write_incomplete_marker(record)
+
+    def checkpoint(
+        self,
+        record: SessionRecord,
+        *,
+        files_done: int,
+        bytes_done: int,
+        current_file: str | None,
+    ) -> None:
+        record.files_done = files_done
+        record.bytes_done = bytes_done
+        record.current_file = current_file
+        record.last_progress_at = datetime.now().astimezone().isoformat()
+        # Checkpoints must never block the UI on a hard-mounted NAS.
+        self.save(record, mirror=False)
+
+    def find_resumable(self, fingerprint: str) -> SessionRecord | None:
+        if not self.directory.exists():
+            return None
+        matches: list[SessionRecord] = []
+        for path in self.directory.glob("*.json"):
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8"))
+                if raw.get("status") not in {"running", "interrupted"}:
+                    continue
+                if raw.get("source_fingerprint") != fingerprint:
+                    continue
+                matches.append(SessionRecord(**raw))
+            except (OSError, TypeError, ValueError):
+                continue
+        return max(matches, key=lambda item: item.started_at, default=None)
+
+    def sync_mirror(self, record: SessionRecord) -> None:
+        """Mirror local state from a worker that is allowed to wait for NFS."""
+        self.save(record, mirror=True)
+        if record.status == "running":
+            self._write_incomplete_marker(record)
+        else:
+            self._remove_incomplete_marker(record)
+
     def finish(
         self,
         record: SessionRecord,
@@ -82,6 +157,7 @@ class SessionStore:
         skipped: int = 0,
         conflicts: int = 0,
         error: str | None = None,
+        mirror: bool = True,
     ) -> None:
         record.completed_at = datetime.now().astimezone().isoformat()
         record.status = status
@@ -89,8 +165,12 @@ class SessionStore:
         record.skipped = skipped
         record.conflicts = conflicts
         record.error = error
-        self.save(record)
-        self._remove_incomplete_marker(record)
+        record.files_done = record.files_total if status == "complete" else record.files_done
+        record.bytes_done = record.bytes_total if status == "complete" else record.bytes_done
+        record.current_file = None
+        self.save(record, mirror=mirror)
+        if mirror:
+            self._remove_incomplete_marker(record)
 
     def _write_incomplete_marker(self, record: SessionRecord) -> None:
         if self.mirror_directory is None:

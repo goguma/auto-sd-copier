@@ -63,6 +63,55 @@ class BackupEngineTests(unittest.TestCase):
             self.assertEqual(result.skipped, 1)
             self.assertEqual(result.copied, 0)
 
+    def test_sha256_verifies_new_file_before_publish(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "source"
+            destination = root / "Photo"
+            source.mkdir()
+            destination.mkdir()
+            photo = source / "A.ARW"
+            photo.write_bytes(b"verified-content")
+            with patch(
+                "sdbackup.backup.engine.capture_datetime",
+                return_value=datetime(2026, 9, 11),
+            ):
+                result = BackupEngine(
+                    chunk_size=4,
+                    minimum_free_bytes=0,
+                    verification="sha256",
+                ).copy(source, (photo,), destination, "Sony", lambda _: None)
+
+            target = destination / "Sony/2026/2026-09-11/A.ARW"
+            self.assertEqual(target.read_bytes(), b"verified-content")
+            self.assertEqual(result.copied, 1)
+            self.assertEqual(tuple(target.parent.glob(".*.part-*")), ())
+
+    def test_rejects_unknown_verification_mode(self) -> None:
+        with self.assertRaises(ValueError):
+            BackupEngine(verification="unknown")
+
+    def test_removes_stale_partial_for_current_target(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "source"
+            target_dir = root / "Photo/Sony/2026/2026-09-11"
+            source.mkdir()
+            target_dir.mkdir(parents=True)
+            photo = source / "A.ARW"
+            photo.write_bytes(b"complete")
+            stale = target_dir / ".A.ARW.part-123"
+            stale.write_bytes(b"partial")
+            with patch(
+                "sdbackup.backup.engine.capture_datetime",
+                return_value=datetime(2026, 9, 11),
+            ):
+                BackupEngine(minimum_free_bytes=0).copy(
+                    source, (photo,), root / "Photo", "Sony", lambda _: None
+                )
+
+            self.assertFalse(stale.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

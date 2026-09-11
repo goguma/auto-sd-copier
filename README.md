@@ -231,6 +231,12 @@ rm /mnt/nas/Photo/.sdbackup-write-test
 192.0.2.10:/export/media /mnt/nas nfs4 _netdev,nofail,x-systemd.automount,x-systemd.mount-timeout=10s,hard,timeo=100,retrans=2 0 0
 ```
 
+`hard`는 NAS가 일시적으로 응답하지 않을 때 쓰기를 실패로 확정하지 않고 재연결을
+기다려 데이터 안전성을 우선합니다. 애플리케이션은 진행이 30초 이상 멈추면 LCD를
+`WAITING FOR NAS`로 전환하고, NAS I/O가 회복되면 진행 중이던 파일부터 자동으로
+계속합니다. `soft` mount는 쓰기 오류나 데이터 손상 가능성이 있으므로 사용하지
+않습니다.
+
 설정을 시험합니다.
 
 ```bash
@@ -264,12 +270,20 @@ mount_point = "/mnt/nas"
 expected_source = "192.0.2.10:/export/media"
 allowed_filesystems = ["nfs", "nfs4"]
 write_probe = true
+
+[backup]
+verification = "sha256"
+stall_timeout_seconds = 30
+auto_resume = true
 ```
 
 - `path`: 파일이 실제 저장될 NAS 하위 디렉터리
 - `mount_point`: NFS가 mount되는 로컬 경로
 - `expected_source`: `findmnt`에 표시되는 NFS server/export와 정확히 일치
 - `write_probe`: 시작 및 백업 전 실제 임시 파일 생성·삭제 검사
+- `verification`: 새 파일을 공개하기 전 원본과 `sha256`으로 전수 비교
+- `stall_timeout_seconds`: 진행 정지 후 NAS 대기 화면으로 바뀌는 시간
+- `auto_resume`: 재부팅 후 같은 카드가 확인되면 중단 세션 자동 재개
 
 LCD 방향이나 버튼 방향이 맞지 않으면 다음 값을 조정합니다.
 
@@ -477,6 +491,8 @@ flowchart TD
     H -- Left / KEY1 --> G
     G -- Eject SD --> I[Unmount safely]
     G -- Start Backup --> J[Copy and verify files]
+    J -- NFS stalled --> R[Waiting for NAS]
+    R -- NFS recovered --> J
     J -- Success --> K[Complete]
     J -- Error --> L[Failed / retry or back]
     J -- Left / KEY3 --> M[Cancel confirmation]
@@ -491,8 +507,9 @@ flowchart TD
 복사 중에는 현재 파일, 처리한 파일 수, 백분율이 갱신됩니다. 완료·실패·취소
 화면은 자동으로 사라지지 않으며, 위/아래로 후속 동작을 고르고 가운데 버튼으로
 선택합니다. 카드는 반드시 `Eject SD` 후 `SD EJECTED` 화면을 확인하고 제거해야
-합니다. 백업 중 강제로 카드를 제거하거나 NAS 연결이 끊기면 작업은 실패로
-처리되고, 불완전한 `.part` 파일은 다음 실행 시 정리됩니다.
+합니다. NAS 응답이 멈추면 백업은 실패로 확정되지 않고 대기 상태로 전환되며,
+연결이 회복되면 자동으로 계속됩니다. 카드를 제거하거나 시스템이 종료되어 작업이
+중단된 경우 불완전한 `.part` 파일은 다음 백업 시작 시 정리됩니다.
 
 ### 화면 예시
 
@@ -540,9 +557,21 @@ NAS 세션 metadata와 실행 중 marker:
 /mnt/nas/Photo/.sdbackup-sessions/<session-id>.incomplete
 ```
 
-정상 완료 시 `.incomplete` marker를 삭제합니다. 실행 중 전원이 끊기면 다음
-시작 때 로컬 `running` 세션을 `interrupted`로 변경하고 본 프로그램이 생성한
-`.part` 파일을 정리합니다.
+세션에는 카드 파일 목록의 fingerprint, 완료 파일·바이트 수, 현재 파일과 마지막
+진행 시각을 파일 단위로 기록합니다. 정상 완료 시 `.incomplete` marker를
+삭제합니다.
+
+실행 중 전원이 끊기면 다음 시작 때 로컬 `running` 세션을 `interrupted`로
+변경합니다. 같은 fingerprint의 카드가 다시 감지되고 NAS가 준비되면 다음 순서로
+자동 복구합니다.
+
+1. 본 프로그램이 생성한 불완전한 `.part` 파일 정리
+2. 이미 존재하는 목적지 파일을 원본과 SHA-256으로 비교하여 건너뛰기
+3. 누락 파일만 다시 복사하고 SHA-256 검증
+4. 세션을 `complete`로 변경하고 `.incomplete` marker 삭제
+
+NAS 상태 확인과 세션 metadata mirror는 별도 thread에서 실행되므로 `hard` NFS가
+대기 중이어도 LCD와 버튼 event loop는 계속 동작합니다.
 
 ## 10. 자주 발생하는 문제
 
@@ -557,6 +586,13 @@ NAS 세션 metadata와 실행 중 marker:
 - NAS 공유 폴더 ACL과 NFS squash/user mapping 확인
 - `touch /mnt/nas/Photo/.sdbackup-write-test`로 실제 쓰기 확인
 - NAS의 UID/GID 정책 확인
+
+### `WAITING FOR NAS`가 오래 지속됨
+
+- Ethernet cable, switch port와 NAS 전원을 확인
+- `journalctl -u sd-backup.service`와 `journalctl -k`에서 NFS 메시지를 확인
+- NAS가 회복되면 카드나 전원을 건드리지 않아도 백업이 자동으로 계속됨
+- 설치 스크립트는 장애 분석을 위해 journal을 최대 200MB/14일간 영구 보관
 
 ### LCD 상단 노이즈 또는 화면 잘림
 

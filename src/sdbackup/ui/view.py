@@ -29,9 +29,11 @@ def view_from_state(state: AppState) -> ViewModel:
         AppPhase.BACKUP_MENU: "BACKUP",
         AppPhase.DETAILS: "DETAILS",
         AppPhase.BACKUP_RUNNING: "BACKING UP",
+        AppPhase.BACKUP_WAITING_NAS: "WAITING FOR NAS",
         AppPhase.BACKUP_COMPLETE: "COMPLETE",
         AppPhase.BACKUP_FAILED: "BACKUP FAILED",
         AppPhase.BACKUP_CANCEL_CONFIRM: "CANCEL BACKUP?",
+        AppPhase.BACKUP_CANCELLING: "CANCELLING",
         AppPhase.BACKUP_CANCELLED: "CANCELLED",
         AppPhase.SHUTDOWN_CONFIRM: "SHUTDOWN?",
         AppPhase.SCANNING_CARD: "SCANNING",
@@ -61,12 +63,18 @@ def view_from_state(state: AppState) -> ViewModel:
             f"Camera: {state.card_manufacturer or 'Unknown'}\n"
             f"Files: {state.files_total:,}\nSize: {gib:.2f} GiB"
         )
-    elif state.phase == AppPhase.BACKUP_RUNNING:
+    elif state.phase in (AppPhase.BACKUP_RUNNING, AppPhase.BACKUP_WAITING_NAS):
         percent = (state.bytes_done / state.bytes_total * 100) if state.bytes_total else 0
-        message = (
-            f"{state.current_file or 'Preparing...'}\n"
-            f"{state.files_done}/{state.files_total} files\n{percent:.0f}%"
-        )
+        if state.phase == AppPhase.BACKUP_WAITING_NAS:
+            message = (
+                "Connection stalled\n"
+                f"Auto-resume enabled\n{state.files_done}/{state.files_total}  {percent:.0f}%"
+            )
+        else:
+            message = (
+                f"{state.current_file or 'Preparing...'}\n"
+                f"{state.files_done}/{state.files_total} files\n{percent:.0f}%"
+            )
     elif state.phase == AppPhase.BACKUP_COMPLETE:
         message = (
             f"Copied {state.copied_files}  Skipped {state.skipped_files}\n"
@@ -79,6 +87,8 @@ def view_from_state(state: AppState) -> ViewModel:
     elif state.phase == AppPhase.BACKUP_CANCEL_CONFIRM:
         menu_items = ("Continue", "Cancel Backup")
         message = "Current file may stop"
+    elif state.phase == AppPhase.BACKUP_CANCELLING:
+        message = state.message or "Waiting for current I/O"
     elif state.phase == AppPhase.BACKUP_CANCELLED:
         menu_items = ("Eject SD", "Back")
         message = "Incomplete backup saved"
@@ -92,7 +102,8 @@ def view_from_state(state: AppState) -> ViewModel:
         status="NAS: Connected" if state.nas_connected else "NAS: Disconnected",
         error=state.error,
         progress=(state.bytes_done / state.bytes_total)
-        if state.phase == AppPhase.BACKUP_RUNNING and state.bytes_total
+        if state.phase in (AppPhase.BACKUP_RUNNING, AppPhase.BACKUP_WAITING_NAS)
+        and state.bytes_total
         else None,
         menu_items=menu_items,
         menu_index=state.menu_index,

@@ -15,7 +15,7 @@ class AppController:
     def render(self) -> None:
         self.display.show(view_from_state(self.state))
 
-    def initialize(self) -> AppState:
+    def initialize(self, *, check_nas: bool = True) -> AppState:
         self.render()
         self.state = self.state.transition(
             AppPhase.CHECKING_NAS,
@@ -23,10 +23,9 @@ class AppController:
             nas_connected=False,
         )
         self.render()
-        return self.refresh_nas()
+        return self.refresh_nas() if check_nas else self.state
 
-    def refresh_nas(self) -> AppState:
-        status = self.nas.check()
+    def apply_nas_status(self, status: NasStatus) -> AppState:
         if status.ready:
             self.state = self.state.transition(
                 AppPhase.READY_NO_CARD,
@@ -42,3 +41,6 @@ class AppController:
             )
         self.render()
         return self.state
+
+    def refresh_nas(self) -> AppState:
+        return self.apply_nas_status(self.nas.check())

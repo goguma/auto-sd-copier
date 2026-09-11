@@ -76,9 +76,13 @@ class BackupEngine:
         *,
         chunk_size: int = 8 * 1024 * 1024,
         minimum_free_bytes: int = 1024**3,
+        verification: str = "sha256",
     ) -> None:
+        if verification not in {"size", "sha256"}:
+            raise ValueError(f"Unsupported verification mode: {verification}")
         self.chunk_size = chunk_size
         self.minimum_free_bytes = minimum_free_bytes
+        self.verification = verification
 
     def copy(
         self,
@@ -124,6 +128,13 @@ class BackupEngine:
                 target.parent.mkdir(parents=True, exist_ok=True)
 
             temporary = target.with_name(f".{target.name}.part-{os.getpid()}")
+            # A previous power loss can leave only this target's hidden part.
+            # Remove it lazily instead of walking the entire NAS tree at boot.
+            for stale in target.parent.glob(f".{target.name}.part-*"):
+                try:
+                    stale.unlink()
+                except OSError:
+                    pass
             try:
                 with source.open("rb") as input_stream, temporary.open("xb") as output_stream:
                     while chunk := input_stream.read(self.chunk_size):
@@ -134,7 +145,10 @@ class BackupEngine:
                         progress(BackupProgress(index - 1, len(candidates), bytes_done, total_bytes, relative))
                     output_stream.flush()
                     os.fsync(output_stream.fileno())
-                if temporary.stat().st_size != source.stat().st_size:
+                if self.verification == "sha256":
+                    if not _same_file(source, temporary, self.chunk_size):
+                        raise BackupError(f"SHA-256 verification failed: {relative}")
+                elif temporary.stat().st_size != source.stat().st_size:
                     raise BackupError(f"Size verification failed: {relative}")
                 temporary.replace(target)
                 copied += 1

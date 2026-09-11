@@ -14,9 +14,11 @@ class AppPhase(StrEnum):
     BACKUP_MENU = "backup_menu"
     DETAILS = "details"
     BACKUP_RUNNING = "backup_running"
+    BACKUP_WAITING_NAS = "backup_waiting_nas"
     BACKUP_COMPLETE = "backup_complete"
     BACKUP_FAILED = "backup_failed"
     BACKUP_CANCEL_CONFIRM = "backup_cancel_confirm"
+    BACKUP_CANCELLING = "backup_cancelling"
     BACKUP_CANCELLED = "backup_cancelled"
     SHUTDOWN_CONFIRM = "shutdown_confirm"
     SCANNING_CARD = "scanning_card"
@@ -44,6 +46,7 @@ class AppState:
     copied_files: int = 0
     skipped_files: int = 0
     conflict_files: int = 0
+    resumed: bool = False
 
     def transition(
         self,

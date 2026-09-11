@@ -13,11 +13,13 @@ ExecStart=@PROJECT_DIR@/.venv/bin/sd-backup --config @CONFIG_PATH@
 Restart=on-failure
 RestartSec=2
 TimeoutStopSec=15
+KillMode=mixed
 RuntimeDirectory=sdbackup
 RuntimeDirectoryMode=0755
 StateDirectory=sdbackup
 StateDirectoryMode=0750
 Environment=PYTHONUNBUFFERED=1
+SyslogIdentifier=sd-backup
 
 # The appliance needs GPIO/SPI, block-device mount, NFS writes, and poweroff.
 ProtectSystem=strict

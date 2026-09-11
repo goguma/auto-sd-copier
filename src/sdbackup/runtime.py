@@ -18,7 +18,12 @@ from sdbackup.storage.mount import SourceMountError, SourceMounter
 from sdbackup.storage.scanner import scan_tree
 from sdbackup.storage.recognizer import recognize_device
 from sdbackup.backup.engine import BackupEngine, BackupError, BackupProgress, BackupResult, media_files
-from sdbackup.backup.session import SessionRecord, SessionStore, cleanup_partial_files
+from sdbackup.backup.session import (
+    SessionRecord,
+    SessionStore,
+    source_fingerprint,
+)
+from sdbackup.system.nas import NasStatus
 from sdbackup.system.power import PowerController
 
 
@@ -45,22 +50,25 @@ class ApplianceRuntime:
         )
         self._session: SessionRecord | None = None
         self._source_device: str | None = None
+        self._source_fingerprint: str | None = None
+        self._last_backup_progress = 0.0
+        self._last_checkpoint_files = -1
+        self._nas_check_thread: Thread | None = None
         self.power = PowerController()
 
     def request_stop(self, *_: object) -> None:
+        self._backup_cancel.set()
         self.stop_event.set()
 
     def run(self) -> None:
         signal.signal(signal.SIGTERM, self.request_stop)
         signal.signal(signal.SIGINT, self.request_stop)
-        self.controller.initialize()
+        # A hard-mounted NFS share may wait indefinitely. Never perform its
+        # health probe on the UI/event-loop thread.
+        self.controller.initialize(check_nas=False)
         recovered = self._session_store.recover_interrupted()
         if recovered:
             LOG.warning("Marked %d interrupted backup session(s)", recovered)
-        if self.controller.state.nas_connected:
-            cleaned = cleanup_partial_files(self.config.destination.path)
-            if cleaned:
-                LOG.warning("Removed %d incomplete partial file(s)", cleaned)
         if self.config.buttons.enabled:
             self.buttons = GpiodButtons(
                 self.config.buttons,
@@ -69,6 +77,7 @@ class ApplianceRuntime:
             self.buttons.start()
         self.monitor = UdevBlockMonitor(lambda: self.events.put(("media", None)))
         self.monitor.start()
+        self._request_nas_check()
         self._refresh_media()
         next_health_check = time.monotonic() + self.config.app.health_check_interval_seconds
         try:
@@ -88,42 +97,40 @@ class ApplianceRuntime:
                         self._show_backup_failed(str(value))
                     elif event == "backup_cancelled":
                         self._show_backup_cancelled(str(value))
+                    elif event == "nas_status":
+                        self._apply_nas_status(value)
                 except Empty:
                     pass
                 if time.monotonic() >= next_health_check:
-                    if self.controller.state.phase in (
-                        AppPhase.BACKUP_RUNNING,
-                        AppPhase.BACKUP_CANCEL_CONFIRM,
-                    ):
-                        if not self._source_still_present():
-                            self._backup_cancel.set()
-                            self._show_backup_failed("SD card removed during backup")
-                        else:
-                            nas_status = self.controller.nas.check()
-                            if not nas_status.ready:
-                                self._backup_cancel.set()
-                                self._show_backup_failed("NAS disconnected during backup")
-                    if self.controller.state.phase in (
-                        AppPhase.READY_NO_CARD,
-                        AppPhase.NAS_OFFLINE,
-                    ):
-                        self.controller.refresh_nas()
+                    self._check_backup_health()
                     next_health_check = time.monotonic() + self.config.app.health_check_interval_seconds
         finally:
             if self.monitor:
                 self.monitor.close()
             if self.buttons:
                 self.buttons.close()
+            if not self._backup_thread or not self._backup_thread.is_alive():
+                try:
+                    self.mounter.unmount()
+                except SourceMountError:
+                    LOG.exception("Unable to unmount source media during shutdown")
 
     def _refresh_media(self) -> None:
         partitions = self.detector.detect()
         devices = tuple(str(item.device) for item in partitions)
         if self.controller.state.phase in (
             AppPhase.BACKUP_RUNNING,
+            AppPhase.BACKUP_WAITING_NAS,
             AppPhase.BACKUP_CANCEL_CONFIRM,
+            AppPhase.BACKUP_CANCELLING,
         ) and self._source_device not in devices:
             self._backup_cancel.set()
-            self._show_backup_failed("SD card removed during backup")
+            self.controller.state = replace(
+                self.controller.state,
+                phase=AppPhase.BACKUP_CANCELLING,
+                message="SD card removed; stopping",
+            )
+            self.controller.render()
             self._last_devices = devices
             return
         if devices == self._last_devices:
@@ -152,6 +159,9 @@ class ApplianceRuntime:
                 match = recognize_device(source_root, result.paths, partition.label)
                 backup_candidates = media_files(result.paths)
                 backup_bytes = sum(path.stat().st_size for path in backup_candidates)
+                self._source_fingerprint = source_fingerprint(
+                    source_root, backup_candidates
+                )
                 self.controller.state = replace(
                     self.controller.state,
                     phase=AppPhase.CARD_READY,
@@ -162,6 +172,7 @@ class ApplianceRuntime:
                     menu_index=0,
                     error=None,
                 )
+                self._maybe_auto_resume()
             except SourceMountError as exc:
                 LOG.exception("Unable to prepare source media")
                 self.controller.state = replace(
@@ -186,6 +197,7 @@ class ApplianceRuntime:
             )
             self._scan_paths = ()
             self._source_device = None
+            self._source_fingerprint = None
         self.controller.render()
 
     def _handle_button(self, name: str) -> None:
@@ -254,7 +266,10 @@ class ApplianceRuntime:
                 self.controller.render()
             elif name == "press" and state.menu_index == 1:
                 self._power_off()
-        elif state.phase == AppPhase.BACKUP_RUNNING and name in {"left", "key3"}:
+        elif state.phase in (
+            AppPhase.BACKUP_RUNNING,
+            AppPhase.BACKUP_WAITING_NAS,
+        ) and name in {"left", "key3"}:
             self.controller.state = replace(
                 state, phase=AppPhase.BACKUP_CANCEL_CONFIRM, menu_index=0
             )
@@ -269,7 +284,10 @@ class ApplianceRuntime:
             elif name == "press" and state.menu_index == 1:
                 self._backup_cancel.set()
                 self.controller.state = replace(
-                    state, phase=AppPhase.BACKUP_CANCELLED, menu_index=0
+                    state,
+                    phase=AppPhase.BACKUP_CANCELLING,
+                    message="Waiting for current I/O",
+                    menu_index=0,
                 )
                 self.controller.render()
         elif state.phase == AppPhase.BACKUP_COMPLETE:
@@ -300,12 +318,11 @@ class ApplianceRuntime:
                 self.controller.state = replace(state, phase=AppPhase.BACKUP_MENU, menu_index=0)
                 self.controller.render()
 
-    def _start_backup(self) -> None:
+    def _start_backup(self, resume: SessionRecord | None = None) -> None:
         if self._backup_thread and self._backup_thread.is_alive():
             return
-        nas_status = self.controller.nas.check()
-        if not nas_status.ready:
-            self._show_backup_failed(nas_status.message)
+        if not self.controller.state.nas_connected:
+            self._show_backup_failed("NAS is not ready")
             return
         candidates = media_files(self._scan_paths)  # type: ignore[arg-type]
         if not candidates:
@@ -323,20 +340,36 @@ class ApplianceRuntime:
             bytes_done=0,
             current_file=None,
             error=None,
+            resumed=resume is not None,
         )
         self.controller.render()
-        self._session = self._session_store.start(
-            source_label=self.controller.state.card_label,
-            manufacturer=self.controller.state.card_manufacturer or "Unknown",
-            files_total=len(candidates),
-            bytes_total=total_bytes,
-        )
+        if resume is None:
+            self._session = self._session_store.start(
+                source_label=self.controller.state.card_label,
+                manufacturer=self.controller.state.card_manufacturer or "Unknown",
+                files_total=len(candidates),
+                bytes_total=total_bytes,
+                source_fingerprint=self._source_fingerprint,
+                mirror=False,
+            )
+        else:
+            resume.files_total = len(candidates)
+            resume.bytes_total = total_bytes
+            self._session_store.resume(resume, mirror=False)
+            self._session = resume
+        self._last_backup_progress = time.monotonic()
+        self._last_checkpoint_files = 0
         self._backup_thread = Thread(target=self._backup_worker, name="backup-worker", daemon=True)
         self._backup_thread.start()
 
     def _backup_worker(self) -> None:
         try:
-            engine = BackupEngine(chunk_size=self.config.backup.chunk_size_mib * 1024 * 1024)
+            if self._session:
+                self._session_store.sync_mirror(self._session)
+            engine = BackupEngine(
+                chunk_size=self.config.backup.chunk_size_mib * 1024 * 1024,
+                verification=self.config.backup.verification,
+            )
             result = engine.copy(
                 self.config.source.mount_point,
                 self._scan_paths,  # type: ignore[arg-type]
@@ -357,8 +390,15 @@ class ApplianceRuntime:
             self.events.put(("backup_failed", str(exc)))
 
     def _show_backup_progress(self, progress: BackupProgress) -> None:
+        self._last_backup_progress = time.monotonic()
+        phase = self.controller.state.phase
+        if phase == AppPhase.BACKUP_WAITING_NAS:
+            LOG.info("NAS I/O recovered; continuing backup")
+            phase = AppPhase.BACKUP_RUNNING
         self.controller.state = replace(
             self.controller.state,
+            phase=phase,
+            nas_connected=True,
             files_done=progress.files_done,
             files_total=progress.files_total,
             bytes_done=progress.bytes_done,
@@ -366,17 +406,28 @@ class ApplianceRuntime:
             current_file=progress.current_file.rsplit("/", 1)[-1][:24],
         )
         self.controller.render()
+        if self._session and progress.files_done > self._last_checkpoint_files:
+            self._session_store.checkpoint(
+                self._session,
+                files_done=progress.files_done,
+                bytes_done=progress.bytes_done,
+                current_file=progress.current_file,
+            )
+            self._last_checkpoint_files = progress.files_done
 
     def _show_backup_complete(self, result: BackupResult) -> None:
         if self._session:
+            record = self._session
             self._session_store.finish(
-                self._session,
+                record,
                 status="complete",
                 copied=result.copied,
                 skipped=result.skipped,
                 conflicts=result.conflicts,
+                mirror=False,
             )
             self._session = None
+            self._sync_session_mirror_async(record)
         self.controller.state = replace(
             self.controller.state,
             phase=AppPhase.BACKUP_COMPLETE,
@@ -390,8 +441,12 @@ class ApplianceRuntime:
     def _show_backup_failed(self, message: str) -> None:
         if self._session:
             status = "cancelled" if self._backup_cancel.is_set() else "failed"
-            self._session_store.finish(self._session, status=status, error=message)
+            record = self._session
+            self._session_store.finish(
+                record, status=status, error=message, mirror=False
+            )
             self._session = None
+            self._sync_session_mirror_async(record)
         self.controller.state = replace(
             self.controller.state,
             phase=AppPhase.BACKUP_FAILED,
@@ -402,8 +457,12 @@ class ApplianceRuntime:
 
     def _show_backup_cancelled(self, message: str) -> None:
         if self._session:
-            self._session_store.finish(self._session, status="cancelled", error=message)
+            record = self._session
+            self._session_store.finish(
+                record, status="cancelled", error=message, mirror=False
+            )
             self._session = None
+            self._sync_session_mirror_async(record)
         self.controller.state = replace(
             self.controller.state,
             phase=AppPhase.BACKUP_CANCELLED,
@@ -417,6 +476,104 @@ class ApplianceRuntime:
         if self._source_device is None:
             return False
         return any(str(item.device) == self._source_device for item in self.detector.detect())
+
+    def _check_backup_health(self, *, now: float | None = None) -> None:
+        phase = self.controller.state.phase
+        if phase not in (
+            AppPhase.BACKUP_RUNNING,
+            AppPhase.BACKUP_WAITING_NAS,
+            AppPhase.BACKUP_CANCEL_CONFIRM,
+            AppPhase.BACKUP_CANCELLING,
+        ):
+            self._request_nas_check()
+            return
+        if not self._source_still_present():
+            self._backup_cancel.set()
+            self.controller.state = replace(
+                self.controller.state,
+                phase=AppPhase.BACKUP_CANCELLING,
+                message="SD card removed; stopping",
+            )
+            self.controller.render()
+            return
+        current = time.monotonic() if now is None else now
+        if (
+            phase == AppPhase.BACKUP_RUNNING
+            and current - self._last_backup_progress
+            >= self.config.backup.stall_timeout_seconds
+        ):
+            LOG.warning("Backup progress stalled; waiting for NAS recovery")
+            self.controller.state = replace(
+                self.controller.state,
+                phase=AppPhase.BACKUP_WAITING_NAS,
+                message="Waiting for NAS recovery",
+                nas_connected=False,
+            )
+            self.controller.render()
+
+    def _request_nas_check(self) -> None:
+        if self._nas_check_thread and self._nas_check_thread.is_alive():
+            return
+
+        def check() -> None:
+            try:
+                status = self.controller.nas.check()
+            except Exception as exc:
+                LOG.exception("NAS health check failed")
+                status = NasStatus(False, str(exc))
+            self.events.put(("nas_status", status))
+
+        self._nas_check_thread = Thread(target=check, name="nas-health", daemon=True)
+        self._nas_check_thread.start()
+
+    def _apply_nas_status(self, status: NasStatus) -> None:
+        state = self.controller.state
+        if state.phase in (
+            AppPhase.BACKUP_RUNNING,
+            AppPhase.BACKUP_WAITING_NAS,
+            AppPhase.BACKUP_CANCEL_CONFIRM,
+            AppPhase.BACKUP_CANCELLING,
+        ):
+            return
+        if state.phase in (
+            AppPhase.CHECKING_NAS,
+            AppPhase.READY_NO_CARD,
+            AppPhase.NAS_OFFLINE,
+        ) and not self._scan_paths:
+            self.controller.apply_nas_status(status)
+        else:
+            self.controller.state = replace(
+                state,
+                nas_connected=status.ready,
+                error=None if status.ready else status.message,
+            )
+            self.controller.render()
+        if status.ready:
+            self._maybe_auto_resume()
+
+    def _maybe_auto_resume(self) -> None:
+        if (
+            not self.config.backup.auto_resume
+            or not self.controller.state.nas_connected
+            or not self._source_fingerprint
+            or not self._scan_paths
+            or (self._backup_thread and self._backup_thread.is_alive())
+        ):
+            return
+        record = self._session_store.find_resumable(self._source_fingerprint)
+        if record is None:
+            return
+        LOG.warning("Automatically resuming interrupted session %s", record.session_id)
+        self._start_backup(resume=record)
+
+    def _sync_session_mirror_async(self, record: SessionRecord) -> None:
+        def sync() -> None:
+            try:
+                self._session_store.sync_mirror(record)
+            except OSError:
+                LOG.exception("Unable to mirror session metadata to NAS")
+
+        Thread(target=sync, name="session-mirror", daemon=True).start()
 
     def _power_off(self) -> None:
         self.controller.state = replace(

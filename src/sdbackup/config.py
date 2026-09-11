@@ -74,9 +74,11 @@ class SourceConfig:
 
 @dataclass(frozen=True, slots=True)
 class BackupConfig:
-    verification: str = "size"
+    verification: str = "sha256"
     chunk_size_mib: int = 8
     session_directory: Path = Path("/var/lib/sdbackup/sessions")
+    stall_timeout_seconds: float = 30.0
+    auto_resume: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -151,10 +153,12 @@ def load_config(path: Path) -> Config:
             read_only=bool(source.get("read_only", True)),
         ),
         backup=BackupConfig(
-            verification=str(backup.get("verification", "size")),
+            verification=str(backup.get("verification", "sha256")),
             chunk_size_mib=int(backup.get("chunk_size_mib", 8)),
             session_directory=Path(
                 backup.get("session_directory", "/var/lib/sdbackup/sessions")
             ),
+            stall_timeout_seconds=float(backup.get("stall_timeout_seconds", 30.0)),
+            auto_resume=bool(backup.get("auto_resume", True)),
         ),
     )

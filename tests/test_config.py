@@ -25,6 +25,9 @@ write_probe = false
         self.assertEqual(config.destination.path, Path("/mnt/nas/Photo"))
         self.assertEqual(config.destination.allowed_filesystems, ("nfs4",))
         self.assertFalse(config.destination.write_probe)
+        self.assertEqual(config.backup.verification, "sha256")
+        self.assertTrue(config.backup.auto_resume)
+        self.assertEqual(config.backup.stall_timeout_seconds, 30.0)
 
 
 if __name__ == "__main__":

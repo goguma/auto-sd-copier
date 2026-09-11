@@ -44,6 +44,8 @@ mount_point = "/run/sdbackup/source"
 read_only = true
 
 [backup]
-verification = "size"
+verification = "sha256"
 chunk_size_mib = 8
 session_directory = "/var/lib/sdbackup/sessions"
+stall_timeout_seconds = 30
+auto_resume = true
